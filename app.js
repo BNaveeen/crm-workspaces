@@ -1,0 +1,855 @@
+"use strict";
+
+const app = document.querySelector("#app");
+const config = window.SHOP_CONFIG;
+const pageUrl = new URL(window.location.href);
+const appBase = new URL(".", document.baseURI);
+const workspaceHome = escapeHtml(appBase.pathname);
+const requestedStore = pageUrl.pathname.startsWith("/s/")
+  ? pageUrl.pathname.slice(3).replace(/\/$/, "") : pageUrl.searchParams.get("store");
+const storeSlug = /^[a-z0-9]+(-[a-z0-9]+)*$/.test(requestedStore || "") && requestedStore.length <= 63
+  ? requestedStore : null;
+const configured = Boolean(config?.url && config?.publishableKey);
+let db;
+try {
+  if (configured) db = window.supabase.createClient(config.url, config.publishableKey);
+} catch {
+  // The sign-in screen displays the configuration error.
+}
+
+const types = {
+  text: "Text box", plate: "Vehicle registration", textarea: "Long text",
+  select: "Dropdown", list: "Multi-select list", number: "Number",
+  date: "Date", checkbox: "Checkbox", label: "Display label"
+};
+const tabs = { overview: "Overview", submit: "Submit form", templates: "Templates", history: "Submission history", profile: "Profile" };
+const icons = { overview: "▦", submit: "⊕", templates: "▤", history: "◷" };
+const formatter = new Intl.DateTimeFormat("en-GB", {
+  dateStyle: "medium", timeStyle: "short", timeZone: "Europe/London"
+});
+const dateInputFormatter = new Intl.DateTimeFormat("en-GB", {
+  year: "numeric", month: "2-digit", day: "2-digit", timeZone: "Europe/London"
+});
+const PAGE_SIZE = 20;
+
+function todayForDateInput(now = new Date()) {
+  const { year, month, day } = Object.fromEntries(dateInputFormatter.formatToParts(now)
+    .map(({ type, value }) => [type, value]));
+  return year + "-" + month + "-" + day;
+}
+
+let user;
+let membership;
+let store;
+let storeName = "Workspace";
+let templates = [];
+let tab = "overview";
+let selectedTemplate;
+let historyFilter = "";
+let historyPage = 0;
+let draft = [];
+let draftName = "";
+let editingTemplate;
+let viewVersion = 0;
+
+function escapeHtml(value) {
+  return String(value ?? "").replace(/[&<>"']/g, char => (
+    { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]
+  ));
+}
+
+function brand() {
+  return '<div class="brand"><span class="brand-mark" aria-hidden="true">' +
+    escapeHtml(Array.from(storeName)[0].toUpperCase()) + '</span><span class="brand-label"><span class="brand-name">' +
+    escapeHtml(storeName) + '</span></span></div>';
+}
+
+function updateStoreBrand(name) {
+  storeName = name;
+  document.title = name + " | Workspace";
+  const label = app.querySelector(".brand-name");
+  if (label) label.textContent = name;
+  const mark = app.querySelector(".brand-mark");
+  if (mark) mark.textContent = Array.from(name)[0].toUpperCase();
+}
+
+function storeLink(slug) {
+  return appBase.pathname + "?store=" + encodeURIComponent(slug);
+}
+
+function applyWorkspaceBrand(workspace) {
+  updateStoreBrand(workspace.store_name);
+  const current = new URL(window.location.href);
+  if (current.pathname === appBase.pathname || current.pathname === appBase.pathname + "index.html") {
+    if (current.searchParams.get("store") === workspace.slug) return;
+    current.searchParams.set("store", workspace.slug);
+    window.history.replaceState(null, "", current);
+  } else if (current.pathname.startsWith("/s/") && current.pathname.slice(3) !== workspace.slug) {
+    current.pathname = "/s/" + workspace.slug;
+    window.history.replaceState(null, "", current);
+  }
+}
+
+function showMessage(node, message, kind = "error") {
+  node.textContent = message;
+  node.dataset.kind = kind;
+  node.hidden = !message;
+}
+
+async function perform(form, action, onSuccess) {
+  const button = form.querySelector('[type="submit"]');
+  const notice = form.querySelector(".notice");
+  button.disabled = true;
+  showMessage(notice, "");
+  try {
+    const result = await action();
+    if (form.isConnected) await onSuccess(result);
+  } catch (error) {
+    if (form.isConnected) showMessage(notice, error.message || "Something went wrong. Please retry.");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function check(result) {
+  if (result.error) throw result.error;
+  return result.data;
+}
+
+function login() {
+  app.innerHTML = '<main class="login"><section class="login-brand">' + brand() + '</section>' +
+    '<section class="login-card"><h1>Staff sign in</h1><p>Use your account to open the workspace.</p>' +
+    '<form id="login"><label>Email<input name="email" type="email" autocomplete="username" required></label>' +
+    '<label>Password<input name="password" type="password" autocomplete="current-password" required></label>' +
+    '<div class="notice" role="status" hidden></div><div class="actions"><button type="submit" class="primary">Sign in</button>' +
+    (storeSlug ? '<a href="' + workspaceHome + '">Use a different workspace</a>' : '') + '</div></form></section></main>';
+  const form = document.querySelector("#login");
+  if (!db) {
+    showMessage(form.querySelector(".notice"), configured
+      ? "Supabase could not start. Check the connection and configuration."
+      : "Connect your Supabase project in dist/config.js to enable sign-in.");
+    form.querySelector("button").disabled = true;
+    return;
+  }
+  form.onsubmit = event => {
+    event.preventDefault();
+    const { email, password } = Object.fromEntries(new FormData(form));
+    perform(form, async () => check(await db.auth.signInWithPassword({ email: email.trim(), password })), () => {});
+  };
+}
+
+async function brandedLogin(version) {
+  if (requestedStore !== null && !storeSlug) {
+    workspaceMessage("Workspace link not found", "Check the address or sign in to choose one of your workspaces.");
+    return;
+  }
+  if (storeSlug) {
+    app.innerHTML = '<main class="login"><section class="login-card"><p role="status">Opening the workspace sign-in…</p></section></main>';
+    try {
+      const workspace = check(await db.rpc("shop_resolve_store", { p_slug: storeSlug }));
+      if (version !== viewVersion) return;
+      if (!workspace) {
+        workspaceMessage("Workspace link not found", "Check the address or sign in to choose one of your workspaces.");
+        return;
+      }
+      applyWorkspaceBrand(workspace);
+    } catch {
+      if (version !== viewVersion) return;
+      workspaceMessage("Sign-in unavailable", "The workspace name could not be loaded. Reload the page to try again.");
+      return;
+    }
+  }
+  if (version === viewVersion) login();
+}
+
+function workspaceMessage(title, description, stores = []) {
+  app.innerHTML = '<main class="login"><section class="login-card">' + heading(title, description) +
+    (stores.length ? '<ul class="store-list">' + stores.map(item => '<li><a class="store-link" href="' +
+      escapeHtml(storeLink(item.slug)) + '">' + escapeHtml(item.store_name) + '</a></li>').join("") + '</ul>' : '') +
+    '<div id="account-notice" class="notice" role="status" hidden></div><div class="actions">' +
+    (requestedStore !== null ? '<a href="' + workspaceHome + '">' + (user ? 'Choose a workspace' : 'Go to sign in') + '</a>' : '') +
+    (user ? '<button id="signout">Sign out</button>' : '') + '</div></section></main>';
+  const signout = app.querySelector("#signout");
+  if (signout) signout.onclick = event => signOut(event.currentTarget);
+}
+
+async function signOut(button) {
+  button.disabled = true;
+  try {
+    check(await db.auth.signOut());
+  } catch (error) {
+    const notice = app.querySelector("#account-notice");
+    if (notice) showMessage(notice, error.message);
+    button.disabled = false;
+  }
+}
+
+async function loadWorkspace() {
+  const version = ++viewVersion;
+  app.innerHTML = '<main class="login"><section class="login-card"><p role="status">Opening your workspace…</p></section></main>';
+  try {
+    const workspace = storeSlug ? check(await db.rpc("shop_resolve_store", { p_slug: storeSlug })) : undefined;
+    if (version !== viewVersion) return;
+    if (requestedStore !== null && !workspace) {
+      workspaceMessage("Workspace link not found", "Check the address or choose another workspace.");
+      return;
+    }
+    let storesQuery = db.from("shop_stores").select("id, slug, store_name").order("store_name").order("id");
+    if (workspace) storesQuery = storesQuery.eq("slug", workspace.slug);
+    const stores = check(await storesQuery);
+    if (version !== viewVersion) return;
+    if (requestedStore === null) {
+      workspaceMessage(stores.length ? "Choose a workspace" : "No workspaces assigned", stores.length
+        ? "Open a workspace you have access to." : "Ask your administrator to grant you workspace access.", stores);
+      return;
+    }
+    const currentStore = storeSlug ? stores[0] : undefined;
+    if (!currentStore) {
+      workspaceMessage("Workspace access unavailable", "Your account does not have access to this workspace. Check your link or choose another workspace.");
+      return;
+    }
+    const [staff, available] = await Promise.all([
+      db.from("shop_staff").select("can_manage").eq("user_id", user.id).eq("store_id", currentStore.id).maybeSingle(),
+      readTemplates(currentStore.id)
+    ]);
+    if (version !== viewVersion) return;
+    const current = check(staff);
+    if (!current) throw new Error("Your workspace membership could not be loaded.");
+    store = currentStore;
+    membership = current;
+    templates = available;
+    applyWorkspaceBrand(store);
+    render();
+  } catch (error) {
+    if (version !== viewVersion) return;
+    app.innerHTML = '<main class="login"><section class="login-card"><h1>Workspace access</h1><p role="status">' +
+      escapeHtml(error.message) + '</p><div id="account-notice" class="notice" role="status" hidden></div>' +
+      '<div class="actions"><a href="' + workspaceHome + '">Choose a workspace</a><button id="retry">Retry</button><button id="signout">Sign out</button></div></section></main>';
+    app.querySelector("#retry").onclick = loadWorkspace;
+    app.querySelector("#signout").onclick = event => signOut(event.currentTarget);
+  }
+}
+
+async function readTemplates(storeId) {
+  const rows = [];
+  for (let offset = 0; ; offset += 100) {
+    const page = check(await db.from("shop_templates").select("*").eq("store_id", storeId)
+      .order("created_at", { ascending: false }).order("id").range(offset, offset + 99));
+    rows.push(...page);
+    if (page.length < 100) return rows;
+  }
+}
+
+function navigate(next) {
+  if (next === "history" && tab !== "history") historyPage = 0;
+  tab = next;
+  render();
+  app.querySelector("h1")?.focus();
+}
+
+function renderWorkspaceNavigation() {
+  const nav = app.querySelector("#workspace-nav");
+  if (!nav) return;
+  const shortcuts = templates.filter(item => item.show_in_navigation);
+  const activeShortcut = tab === "submit" && shortcuts.some(item => item.id === selectedTemplate);
+  nav.innerHTML = Object.entries(icons).map(([id, icon]) =>
+    '<button data-tab="' + id + '"' + (id === tab && !activeShortcut ? ' aria-current="page"' : '') +
+    '><span aria-hidden="true">' + icon + '</span>' + tabs[id] + '</button>').join("") +
+    (shortcuts.length ? '<div class="form-shortcuts" role="group" aria-label="Form shortcuts">' +
+      shortcuts.map(item => '<button data-shortcut="' + escapeHtml(item.id) + '"' +
+        (activeShortcut && item.id === selectedTemplate ? ' aria-current="page"' : '') +
+        '><span aria-hidden="true">▤</span>' + escapeHtml(item.name) + '</button>').join("") + '</div>' : '');
+  nav.querySelectorAll("[data-tab]").forEach(button => {
+    button.onclick = () => navigate(button.dataset.tab);
+  });
+  nav.querySelectorAll("[data-shortcut]").forEach(button => {
+    button.onclick = () => {
+      if (tab === "submit" && selectedTemplate === button.dataset.shortcut) return;
+      selectedTemplate = button.dataset.shortcut;
+      navigate("submit");
+    };
+  });
+}
+
+function render() {
+  const version = ++viewVersion;
+  app.innerHTML = '<div class="shell"><aside>' + brand() + '<nav id="workspace-nav" aria-label="Workspace">' +
+    '</nav><div class="account"><div class="account-name">' + escapeHtml(accountName()) + '</div>' +
+    '<div class="account-role">' + (membership.can_manage ? "Manager" : "Staff") +
+    '</div><div class="account-actions"><button data-tab="profile"' +
+    (tab === "profile" ? ' aria-current="page"' : '') + '>Profile</button><button id="signout">Sign out</button></div>' +
+    '<a class="switch-store" href="' + workspaceHome + '">Switch workspace</a>' +
+    '<div id="account-notice" class="notice" role="status" hidden></div>' +
+    '</div></aside><main class="workspace"><div id="view"></div></main></div>';
+  renderWorkspaceNavigation();
+  app.querySelector('[data-tab="profile"]').onclick = () => navigate("profile");
+  app.querySelector("#signout").onclick = event => signOut(event.currentTarget);
+  const view = app.querySelector("#view");
+  const views = { overview, submit: submitView, templates: templatesView, history: historyView, profile: profileView };
+  (async () => views[tab](view))().catch(error => {
+    if (version !== viewVersion) return;
+    view.innerHTML = heading(tabs[tab]) + '<div class="notice" data-kind="error" role="status">' +
+      escapeHtml(error.message) + '</div><button id="retry-view">Retry</button>';
+    view.querySelector("button").onclick = render;
+  });
+}
+
+function heading(title, description = "") {
+  return '<header class="page-header"><h1 tabindex="-1">' + escapeHtml(title) + '</h1>' +
+    (description ? '<p>' + escapeHtml(description) + '</p>' : '') + '</header>';
+}
+
+function displayName() {
+  const name = user?.user_metadata?.display_name;
+  return typeof name === "string" ? name.trim() : "";
+}
+
+function accountName() {
+  return displayName() || user?.email || "Staff account";
+}
+
+function updateAccountDisplay(nextUser) {
+  if (!nextUser || nextUser.id !== user?.id) return;
+  user = nextUser;
+  const account = app.querySelector(".account-name");
+  if (account) account.textContent = accountName();
+  const email = app.querySelector("#current-email");
+  if (email) email.textContent = user.email || "No email set";
+}
+
+function profileView(view) {
+  const emailChangeEnabled = config?.emailChangeEnabled === true;
+  view.innerHTML = heading("Profile", "Manage your account details.") +
+    (membership.can_manage ? '<section class="panel narrow"><h2>Workspace name</h2>' +
+      '<p>The name appears on the sign-in screen and in the sidebar. Existing links still work after a rename.</p><form id="store-name-form">' +
+      '<label>Workspace name<input name="store-name" maxlength="60" autocomplete="organization" required></label>' +
+      '<div class="notice" role="status" hidden></div><button type="submit" class="primary">Save workspace name</button></form>' +
+      '<label class="store-share">Workspace sign-in link<input id="store-sign-in-link" readonly value="' +
+      escapeHtml(new URL(storeLink(store.slug), pageUrl.origin).href) + '"></label></section>' : '') +
+    '<section class="panel narrow"><h2>Display name</h2><form id="profile-name">' +
+    '<label>Name<input name="display-name" maxlength="100" autocomplete="name"></label>' +
+    '<div class="notice" role="status" hidden></div><button type="submit" class="primary">Save name</button></form></section>' +
+    '<section class="panel narrow"><h2>Sign-in email</h2><p>Current email</p><p id="current-email">' +
+    escapeHtml(user.email || "No email set") + '</p>' + (emailChangeEnabled ? '<form id="profile-email">' +
+    '<label>New email<input name="new-email" type="email" autocomplete="email" required></label>' +
+    '<div class="notice" role="status" hidden></div><button type="submit" class="primary">Request email change</button></form>' :
+    '<p>Email changes will be available once confirmation emails are configured.</p>') + '</section>';
+
+  const storeForm = view.querySelector("#store-name-form");
+  if (storeForm) {
+    const signInLink = view.querySelector("#store-sign-in-link");
+    signInLink.onclick = () => signInLink.select();
+    const input = storeForm.elements["store-name"];
+    input.value = storeName;
+    storeForm.onsubmit = event => {
+      event.preventDefault();
+      const name = input.value.trim();
+      perform(storeForm, async () => {
+        const storeId = store.id;
+        const saved = check(await db.rpc("shop_rename_workspace", { p_store: storeId, p_name: name }));
+        if (store?.id === storeId) {
+          store = { ...store, ...saved };
+          applyWorkspaceBrand(store);
+        }
+        return saved;
+      }, saved => {
+        if (input.value.trim() === name) input.value = saved.store_name;
+        signInLink.value = new URL(storeLink(saved.slug), pageUrl.origin).href;
+        showMessage(storeForm.querySelector(".notice"), "Workspace name saved.", "success");
+      });
+    };
+  }
+
+  const nameForm = view.querySelector("#profile-name");
+  const nameInput = nameForm.elements["display-name"];
+  nameInput.value = displayName();
+  nameForm.onsubmit = event => {
+    event.preventDefault();
+    const name = nameInput.value.trim();
+    perform(nameForm, async () => {
+      const { user: updated } = check(await db.auth.updateUser({ data: { display_name: name } }));
+      updateAccountDisplay(updated);
+    }, () => {
+      if (nameInput.value.trim() === name) nameInput.value = displayName();
+      showMessage(nameForm.querySelector(".notice"), "Display name saved.", "success");
+    });
+  };
+
+  if (!emailChangeEnabled) return;
+  const emailForm = view.querySelector("#profile-email");
+  const emailInput = emailForm.elements["new-email"];
+  emailForm.onsubmit = event => {
+    event.preventDefault();
+    const email = emailInput.value.trim();
+    if (email.toLowerCase() === user.email?.toLowerCase()) {
+      showMessage(emailForm.querySelector(".notice"), "Enter a different email address.");
+      return;
+    }
+    const emailRedirectTo = appBase.href;
+    perform(emailForm, async () => {
+      const result = await db.auth.updateUser({ email }, { emailRedirectTo });
+      if (result.error?.code === "over_email_send_rate_limit") {
+        throw new Error("Supabase has reached its email sending limit. Your sign-in email is unchanged. Try again later or ask your project administrator to review the Auth email limits.");
+      }
+      if (result.error?.code === "email_address_invalid") {
+        throw new Error("Supabase could not validate an address for the confirmation email. Check both email addresses. If they are correct, ask your project administrator to check the Supabase Auth logs.");
+      }
+      if (result.error?.code === "email_address_not_authorized") {
+        throw new Error("Your Supabase project cannot send confirmation email to one of these addresses. Ask your project administrator to configure a custom email sender.");
+      }
+      const { user: updated } = check(result);
+      updateAccountDisplay(updated);
+    }, () => {
+      if (emailInput.value.trim() === email) emailForm.reset();
+      showMessage(emailForm.querySelector(".notice"), user.email?.toLowerCase() === email.toLowerCase()
+        ? "Sign-in email updated." : "Check your inboxes for confirmation links to complete the email change.", "success");
+    });
+  };
+}
+
+function historyRows(rows) {
+  if (!rows.length) return '<p class="empty">No submissions to show.</p>';
+  return '<div class="table-scroll"><table><thead><tr><th scope="col">Form</th><th scope="col">Record</th>' +
+    '<th scope="col">Submitted (UK time)</th></tr></thead><tbody>' + rows.map(row => {
+      const template = templates.find(item => item.id === row.template_id);
+      const fields = row.template_fields || template?.fields || [];
+      const first = fields.find(field => field.type === "plate" && row.answers[field.id]) ||
+        fields.find(field => row.answers[field.id] !== undefined);
+      const answers = fields.filter(field => row.answers[field.id] !== undefined).map(field =>
+        '<dt>' + escapeHtml(field.label) + '</dt><dd>' + escapeHtml(formatAnswer(row.answers[field.id])) + '</dd>').join("");
+      return '<tr><td>' + escapeHtml(row.template_name || template?.name || "Form") + '</td><td><details><summary>' +
+        escapeHtml(first ? formatAnswer(row.answers[first.id]) : "View answers") + '</summary><dl>' +
+        (answers || "<dd>No answers recorded</dd>") + '</dl></details></td><td><time datetime="' +
+        escapeHtml(row.submitted_at) + '">' + formatter.format(new Date(row.submitted_at)) + '</time></td></tr>';
+    }).join("") + '</tbody></table></div>';
+}
+
+function formatAnswer(value) {
+  if (Array.isArray(value)) return value.join(", ");
+  if (typeof value === "boolean") return value ? "Yes" : "No";
+  return value;
+}
+
+function historyQuery() {
+  const columns = "id,template_id,submitted_at,answers";
+  return db.from("shop_submissions").select(columns + ",template_name,template_fields").eq("store_id", store.id)
+    .order("submitted_at", { ascending: false }).order("id", { ascending: false });
+}
+
+async function overview(view) {
+  view.innerHTML = heading("Overview", "Review templates and submissions.") + '<p role="status">Loading overview…</p>';
+  const [summary, recent] = await Promise.all([db.rpc("shop_summary", { p_store: store.id }), historyQuery().limit(5)]);
+  if (!view.isConnected) return;
+  const data = check(summary);
+  const rows = check(recent);
+  const cards = [["Today’s submissions", data.today], ["Total submissions", data.submissions],
+    ["Saved templates", data.templates]];
+  if (data.used_templates !== undefined) cards.push(["Templates with submissions", data.used_templates]);
+  view.innerHTML = heading("Overview", "Review templates and submissions.") +
+    '<section class="metrics" aria-label="Workspace totals">' + cards.map(([label, value]) =>
+      '<div class="metric"><span>' + label + '</span><strong>' + Number(value).toLocaleString("en-GB") + '</strong></div>').join("") +
+    '</section>' +
+    '<section class="panel"><div class="section-heading"><h2>Recent submissions</h2><button id="all">View history</button></div>' +
+    historyRows(rows) + '</section>';
+  view.querySelector("#all").onclick = () => navigate("history");
+}
+
+function templateOptions(selected) {
+  return templates.map(item => '<option value="' + escapeHtml(item.id) + '"' +
+    (item.id === selected ? " selected" : "") + '>' + escapeHtml(item.name) + '</option>').join("");
+}
+
+function inputField(field) {
+  const label = escapeHtml(field.label);
+  if (field.type === "label") return '<p class="form-label">' + label + '</p>';
+  const required = field.required ? " required" : "";
+  const name = ' name="' + escapeHtml(field.id) + '"' + required;
+  let input;
+  if (field.type === "select" || field.type === "list") {
+    const multi = field.type === "list";
+    input = '<select' + name + (multi ? ' multiple size="' + Math.min(field.options.length, 5) + '"' : '') + '>' +
+      (multi ? '' : '<option value="">Choose an option</option>') +
+      field.options.map(value => '<option>' + escapeHtml(value) + '</option>').join("") + '</select>';
+  } else if (field.type === "textarea") {
+    input = '<textarea' + name + ' maxlength="1000" rows="3"></textarea>';
+  } else if (field.type === "checkbox") {
+    input = '<input type="checkbox"' + name + '>';
+    return '<label class="check">' + input + '<span>' + label + (field.required ? ' <span class="required">*</span>' : '') + '</span></label>';
+  } else {
+    const type = ["number", "date"].includes(field.type) ? field.type : "text";
+    const extras = field.type === "plate" ? ' autocapitalize="characters" spellcheck="false" maxlength="30" placeholder="AB12 CDE"' :
+      type === "number" ? ' step="any"' : type === "date" ? ' value="' + todayForDateInput() + '"' :
+      ' maxlength="1000"';
+    input = '<input type="' + type + '"' + name + extras + '>';
+  }
+  return '<label>' + label + (field.required ? ' <span class="required">*</span>' : '') + input +
+    (field.type === "list" ? '<small>Hold Ctrl or Command to choose multiple options.</small>' : '') + '</label>';
+}
+
+function submitView(view) {
+  const template = templates.find(item => item.id === selectedTemplate) || templates[0];
+  view.innerHTML = heading("Submit form", "Choose a template and record a submission.");
+  if (!template) {
+    view.innerHTML += '<div class="panel"><p>No saved templates are available.</p></div>';
+    return;
+  }
+  selectedTemplate = template.id;
+  renderWorkspaceNavigation();
+  view.innerHTML += '<section class="panel narrow"><label for="template">Form template</label>' +
+    '<select id="template">' + templateOptions(selectedTemplate) + '</select><hr><h2>' + escapeHtml(template.name) + '</h2>' +
+    '<form id="submission">' + template.fields.map(inputField).join("") +
+    '<div class="notice" role="status" hidden></div><button type="submit" class="primary">Submit form</button></form></section>';
+  view.querySelector("#template").onchange = event => {
+    selectedTemplate = event.target.value;
+    submitView(view);
+  };
+  const form = view.querySelector("#submission");
+  form.onsubmit = event => {
+    event.preventDefault();
+    const formData = new FormData(form);
+    const answers = Object.fromEntries(template.fields.filter(field => field.type !== "label").map(field => {
+      const value = formData.get(field.id);
+      if (field.type === "list") return [field.id, formData.getAll(field.id)];
+      if (field.type === "checkbox") return [field.id, formData.has(field.id)];
+      if (field.type === "number") return [field.id, value === "" ? null : Number(value)];
+      return [field.id, value];
+    }));
+    perform(form, async () => check(await db.rpc("shop_submit", {
+      p_template: template.id, p_answers: answers,
+      ...(template.revision ? { p_revision: template.revision } : {})
+    })), () => {
+      const today = todayForDateInput();
+      form.querySelectorAll('input[type="date"]').forEach(input => { input.defaultValue = today; });
+      form.reset();
+      showMessage(form.querySelector(".notice"), "Submission saved.", "success");
+      form.querySelector("input, select, textarea")?.focus();
+    });
+  };
+}
+
+function newField() {
+  return { id: crypto.randomUUID(), label: "", type: "text", required: false, unique: false, optionsText: "" };
+}
+
+function templatesView(view) {
+  view.innerHTML = heading("Templates", "Open an existing form or manage reusable templates.") +
+    '<section class="panel"><h2>Saved templates</h2><div class="template-list">' + templates.map(item =>
+      '<div><span><strong>' + escapeHtml(item.name) + '</strong><small>' +
+      item.fields.filter(field => field.type !== "label").length + ' input fields</small></span>' +
+      '<div class="actions"><button data-open="' + escapeHtml(item.id) + '">Open form</button>' +
+      (membership.can_manage && item.revision
+        ? '<button data-edit="' + escapeHtml(item.id) + '">Edit template</button>' +
+          '<button data-versions="' + escapeHtml(item.id) + '">Version history</button>' : '') +
+      (membership.can_manage && typeof item.show_in_navigation === "boolean" ?
+        '<div class="navigation-control"><label class="navigation-switch"><input type="checkbox" role="switch" data-navigation="' +
+        escapeHtml(item.id) + '" aria-label="Show ' + escapeHtml(item.name) + ' in navigation"' +
+        (item.show_in_navigation ? ' checked' : '') +
+        '><span class="switch-track" aria-hidden="true"></span>Show in navigation</label>' +
+        '<small role="status" hidden></small></div>' : '') +
+      '</div></div>').join("") +
+    '</div></section>' + (membership.can_manage ? '<section class="panel builder"><h2>' +
+      (editingTemplate ? 'Edit template' : 'Build a template') + '</h2>' +
+      '<form id="builder"><label>Template name<input name="template-name" maxlength="100" required></label>' +
+      '<div id="fields"></div><div class="notice" role="status" hidden></div><div class="actions">' +
+      '<button type="button" id="add-field">Add field</button>' +
+      (editingTemplate ? '<button type="button" id="cancel-edit">Cancel edit</button>' : '') +
+      '<button type="submit" class="primary">' + (editingTemplate ? 'Save changes' : 'Save template') +
+      '</button></div></form></section>' : '');
+  view.querySelectorAll("[data-open]").forEach(button => {
+    button.onclick = () => {
+      selectedTemplate = button.dataset.open;
+      navigate("submit");
+    };
+  });
+  if (!membership.can_manage) return;
+  view.querySelectorAll("[data-navigation]").forEach(input => {
+    input.onchange = async () => {
+      const id = input.dataset.navigation;
+      const shown = input.checked;
+      const signedInUser = user.id;
+      const storeId = store.id;
+      const status = input.closest(".navigation-control").querySelector("[role=status]");
+      input.disabled = true;
+      showMessage(status, "");
+      try {
+        const saved = check(await db.rpc("shop_set_template_navigation", { p_template: id, p_show: shown }));
+        if (user?.id !== signedInUser || store?.id !== storeId) return;
+        templates = templates.map(item => item.id === id ? { ...item, show_in_navigation: saved } : item);
+        renderWorkspaceNavigation();
+        const active = app.querySelector('[data-navigation="' + CSS.escape(id) + '"]');
+        if (active) {
+          active.checked = saved;
+          showMessage(active.closest(".navigation-control").querySelector("[role=status]"),
+            saved ? "Added to navigation." : "Removed from navigation.", "success");
+        }
+      } catch (error) {
+        input.checked = !shown;
+        if (input.isConnected) showMessage(status, error.message || "Could not change the shortcut.");
+      } finally {
+        input.disabled = false;
+      }
+    };
+  });
+  view.querySelectorAll("[data-versions]").forEach(button => {
+    button.onclick = () => showVersions(view, templates.find(item => item.id === button.dataset.versions));
+  });
+  view.querySelectorAll("[data-edit]").forEach(button => {
+    button.onclick = () => {
+      editingTemplate = templates.find(item => item.id === button.dataset.edit);
+      draftName = editingTemplate.name;
+      draft = editingTemplate.fields.map(({ options, ...field }) => ({
+        ...field, optionsText: options?.join("\n") || ""
+      }));
+      templatesView(view);
+      view.querySelector('[name="template-name"]').focus();
+    };
+  });
+  if (!draft.length) draft = [newField()];
+  const form = view.querySelector("#builder");
+  form.elements["template-name"].value = draftName;
+  form.elements["template-name"].oninput = event => { draftName = event.target.value; };
+  const cancel = form.querySelector("#cancel-edit");
+  if (cancel) cancel.onclick = () => {
+    editingTemplate = undefined;
+    draft = [];
+    draftName = "";
+    templatesView(view);
+  };
+  renderFields(form);
+  form.querySelector("#add-field").onclick = () => {
+    if (draft.length >= 40) return;
+    draft.push(newField());
+    renderFields(form);
+    form.querySelector(".field-card:last-child [data-prop=label]").focus();
+  };
+  form.onsubmit = event => {
+    event.preventDefault();
+    const fields = draft.map(({ optionsText, ...field }) => {
+      if (field.type === "label") return { ...field, required: false, unique: false };
+      if (["select", "list"].includes(field.type)) {
+        return { ...field, options: optionsText.split(/\r?\n/).map(value => value.trim()).filter(Boolean) };
+      }
+      return field;
+    });
+    const name = draftName.trim();
+    const editing = editingTemplate;
+    const savedBy = user.id;
+    const controls = [...form.querySelectorAll("input, select, textarea, button[type=button]")]
+      .filter(control => !control.disabled);
+    controls.forEach(control => { control.disabled = true; });
+    perform(form, async () => {
+      const args = { p_name: name, p_fields: fields };
+      const result = editing
+        ? check(await db.rpc("shop_edit_template", { ...args, p_template: editing.id, p_revision: editing.revision }))
+        : check(await db.rpc("shop_save_template", { ...args, p_store: store.id }));
+      const id = editing ? editing.id : result;
+      if (user?.id === savedBy) {
+        if (editing) {
+          templates = templates.map(item => item.id === id ? { ...item, name, fields, revision: result } : item);
+        } else {
+          templates.unshift({
+            id, name, fields, protected_field_ids: [], revision: 1,
+            show_in_navigation: false
+          });
+        }
+        if (form.isConnected) {
+          editingTemplate = undefined;
+          draft = [];
+          draftName = "";
+        }
+      }
+      return id;
+    }, id => {
+      selectedTemplate = id;
+      renderWorkspaceNavigation();
+      templatesView(view);
+      showMessage(view.querySelector(".notice"), editing ? "Changes saved." : "Template saved.", "success");
+    }).finally(() => controls.forEach(control => { control.disabled = false; }));
+  };
+}
+
+async function showVersions(view, template, message = "") {
+  const manager = user.id;
+  view.querySelector("#version-history")?.remove();
+  const panel = document.createElement("section");
+  panel.id = "version-history";
+  panel.className = "panel";
+  panel.innerHTML = '<h2 tabindex="-1">Version history · ' + escapeHtml(template.name) +
+    '</h2><p role="status">Loading versions…</p>';
+  view.querySelector(".builder").before(panel);
+  panel.querySelector("h2").focus();
+  try {
+    const versions = [];
+    for (let offset = 0; ; offset += 100) {
+      const { data, error } = await db.from("shop_template_versions")
+        .select("revision,name,fields,saved_at,restored_from,is_baseline")
+        .eq("template_id", template.id).order("revision", { ascending: false }).range(offset, offset + 99);
+      if (error) throw new Error(error.code === "PGRST205"
+        ? "Apply the template version history migration in Supabase to enable this feature." : error.message);
+      if (!panel.isConnected) return;
+      versions.push(...data);
+      if (data.length < 100) break;
+    }
+    if (!panel.isConnected) return;
+    const latestRevision = versions[0]?.revision;
+    const title = panel.querySelector("h2");
+    panel.replaceChildren(title);
+    panel.insertAdjacentHTML("beforeend", '<p role="status">' + escapeHtml(message ||
+      "Restore an earlier version to make it current. The full history is kept.") + '</p>' +
+      '<div class="template-list">' + versions.map(version => {
+        const current = version.revision === latestRevision;
+        const source = version.restored_from ? ' · Restored from version ' + version.restored_from : '';
+        return '<div><details><summary>Version ' + version.revision + (current ? ' · Current' : '') + ' · ' +
+          escapeHtml(version.name) + '</summary><small>' + (version.is_baseline ? 'Tracking started ' : '') +
+          formatter.format(new Date(version.saved_at)) +
+          escapeHtml(source) + '</small><ul>' + version.fields.map(field => '<li>' + escapeHtml(field.label) + ' · ' +
+            escapeHtml(types[field.type]) + (field.required ? ' · Required' : '') + (field.unique ? ' · Unique' : '') +
+            (field.options?.length ? '<small>' + escapeHtml(field.options.join(", ")) + '</small>' : '') + '</li>').join("") +
+          '</ul></details>' + (current ? '' : '<button data-restore="' + version.revision +
+            '">Restore version ' + version.revision + '</button>') + '</div>';
+      }).join("") + '</div>');
+    panel.querySelectorAll("[data-restore]").forEach(button => {
+      button.onclick = async () => {
+        const revision = Number(button.dataset.restore);
+        if (!window.confirm("Restore version " + revision + " of this template? This creates a new current version.")) return;
+        const buttons = [...panel.querySelectorAll("[data-restore]")];
+        buttons.forEach(control => { control.disabled = true; });
+        try {
+          const next = check(await db.rpc("shop_restore_template", {
+            p_template: template.id, p_revision: latestRevision, p_restore_revision: revision
+          }));
+          const saved = versions.find(item => item.revision === revision);
+          const restored = { ...template, name: saved.name, fields: saved.fields, revision: next };
+          if (user?.id === manager) {
+            templates = templates.map(item => item.id === restored.id ? restored : item);
+            renderWorkspaceNavigation();
+          }
+          if (!panel.isConnected) return;
+          if (editingTemplate?.id === restored.id) {
+            editingTemplate = undefined;
+            draft = [];
+            draftName = "";
+          }
+          templatesView(view);
+          await showVersions(view, restored, "Version " + revision + " restored as version " + next + ".");
+        } catch (error) {
+          if (panel.isConnected) showMessage(panel.querySelector("[role=status]"), error.message);
+        } finally {
+          buttons.forEach(control => { control.disabled = false; });
+        }
+      };
+    });
+  } catch (error) {
+    if (panel.isConnected) showMessage(panel.querySelector("[role=status]"), error.message);
+  }
+}
+
+function renderFields(form) {
+  form.querySelector("#add-field").disabled = draft.length >= 40;
+  const container = form.querySelector("#fields");
+  container.innerHTML = draft.map((field, index) => {
+    const protectedField = editingTemplate?.protected_field_ids?.includes(field.id);
+    const locked = protectedField ? " disabled" : "";
+    const typeOptions = Object.entries(types).map(([id, label]) => '<option value="' + id + '"' +
+      (field.type === id ? ' selected' : '') + '>' + label + '</option>').join("");
+    return '<fieldset class="field-card" data-index="' + index + '"><legend>Field ' + (index + 1) +
+      ' of ' + draft.length +
+      '</legend><div class="field-grid"><label>Label<input data-prop="label" value="' + escapeHtml(field.label) +
+      '" maxlength="120" required></label><label>Type<select data-prop="type"' + locked + '>' + typeOptions + '</select></label></div>' +
+      (["select", "list"].includes(field.type) ? '<label>Choices, one per line<textarea data-prop="optionsText" rows="3" required>' +
+        escapeHtml(field.optionsText) + '</textarea></label>' : '') +
+      '<div class="field-actions">' + (field.type === "label" ? '' : '<label class="check"><input type="checkbox" data-prop="required"' +
+        (field.required ? ' checked' : '') + locked + '> Required</label><label class="check"><input type="checkbox" data-prop="unique"' +
+        (field.unique ? ' checked' : '') + locked + '> Unique</label>') +
+      '<div class="field-controls"><button type="button" data-move="up"' +
+      (index === 0 ? ' disabled' : '') + '>Move up</button>' +
+      '<button type="button" data-move="down"' + (index === draft.length - 1 ? ' disabled' : '') + '>Move down</button>' +
+      '<button type="button" data-remove' + (draft.length === 1 || protectedField ? ' disabled' : '') +
+      '>Remove</button></div></div></fieldset>';
+  }).join("");
+  container.querySelectorAll("[data-prop]").forEach(input => {
+    input.oninput = () => {
+      const field = draft[Number(input.closest("fieldset").dataset.index)];
+      field[input.dataset.prop] = input.type === "checkbox" ? input.checked : input.value;
+      if (input.dataset.prop === "type") {
+        const index = input.closest("fieldset").dataset.index;
+        renderFields(form);
+        container.querySelector('[data-index="' + index + '"] [data-prop=type]').focus();
+      }
+    };
+  });
+  container.querySelectorAll("[data-move]").forEach(button => {
+    button.onclick = () => {
+      const index = Number(button.closest("fieldset").dataset.index);
+      const direction = button.dataset.move;
+      const destination = index + (direction === "up" ? -1 : 1);
+      [draft[index], draft[destination]] = [draft[destination], draft[index]];
+      renderFields(form);
+      const moved = container.querySelector('[data-index="' + destination + '"]');
+      const sameControl = moved.querySelector('[data-move="' + direction + '"]:not(:disabled)');
+      (sameControl || moved.querySelector("[data-prop=label]")).focus();
+    };
+  });
+  container.querySelectorAll("[data-remove]").forEach(button => {
+    button.onclick = () => {
+      draft.splice(Number(button.closest("fieldset").dataset.index), 1);
+      renderFields(form);
+      form.querySelector("#add-field").focus();
+    };
+  });
+}
+
+async function historyView(view) {
+  view.innerHTML = heading("Submission history", "Filter by template and expand a record to view its answers.") +
+    '<section class="panel"><label for="filter">Form template</label><select id="filter"><option value="">All templates</option>' +
+    templateOptions(historyFilter) + '</select><div id="history-results" aria-live="polite"><p>Loading submissions…</p></div></section>';
+  view.querySelector("#filter").onchange = event => {
+    historyFilter = event.target.value;
+    historyPage = 0;
+    render();
+    app.querySelector("#filter")?.focus();
+  };
+  const query = historyQuery();
+  if (historyFilter) query.eq("template_id", historyFilter);
+  const offset = historyPage * PAGE_SIZE;
+  const rows = check(await query.range(offset, offset + PAGE_SIZE));
+  if (!view.isConnected) return;
+  const results = view.querySelector("#history-results");
+  results.innerHTML = historyRows(rows.slice(0, PAGE_SIZE)) + '<div class="pagination"><button id="previous"' +
+    (historyPage === 0 ? ' disabled' : '') + '>Previous</button><span>Page ' + (historyPage + 1) + '</span><button id="next"' +
+    (rows.length <= PAGE_SIZE ? ' disabled' : '') + '>Next</button></div>';
+  results.querySelector("#previous").onclick = () => { historyPage--; render(); };
+  results.querySelector("#next").onclick = () => { historyPage++; render(); };
+}
+
+if (db) {
+  let initialized = false;
+  db.auth.onAuthStateChange((_event, session) => {
+    const next = session?.user;
+    if (initialized && next?.id === user?.id) {
+      updateAccountDisplay(next);
+      return;
+    }
+    initialized = true;
+    user = next;
+    const version = ++viewVersion;
+    membership = undefined;
+    store = undefined;
+    templates = [];
+    draft = [];
+    draftName = "";
+    editingTemplate = undefined;
+    selectedTemplate = undefined;
+    historyFilter = "";
+    historyPage = 0;
+    tab = "overview";
+    setTimeout(() => {
+      if (version !== viewVersion) return;
+      if (user) loadWorkspace();
+      else void brandedLogin(version);
+    }, 0);
+  });
+} else {
+  login();
+}
+app.removeAttribute("aria-busy");
