@@ -45,6 +45,9 @@ form > button { justify-self: start; }
 .login > .login-card:only-child { grid-column: 1 / -1; }
 .shell { min-height: 100vh; display: grid; grid-template-columns: 240px minmax(0, 1fr); }
 aside { padding: 1.65rem 1.15rem; background: #102e29; color: white; display: flex; flex-direction: column; gap: 2rem; }
+.sidebar-header { display: flex; justify-content: space-between; align-items: center; gap: .75rem; min-width: 0; }
+#menu-toggle { display: none; }
+#sidebar-content { display: contents; }
 aside nav { display: grid; gap: .3rem; }
 aside button { text-align: left; border-color: transparent; color: #d9e6e1; background: transparent; }
 aside button:hover,aside button[aria-current] { background: #254b41; color: white; }
@@ -84,6 +87,12 @@ aside nav span { display: inline-block; width: 1.55rem; color: #a8d8c4; }
 .template-list > div:last-child { border-bottom: 0; padding-bottom: 0; }
 .actions { justify-content: flex-start; }
 .table-scroll { overflow-x: auto; }
+.history-actions { gap: .45rem; }
+.danger { color: #8d2a27; }
+#history-editor { margin-bottom: 1rem; }
+.choice-list { min-width: 0; margin: 0; padding: .6rem .9rem; border: 1px solid var(--line); border-radius: 8px; }
+.choice-list legend { font-size: .94rem; font-weight: 650; }
+.choice-list .check { min-height: 42px; }
 table { width: 100%; border-collapse: collapse; margin-top: .65rem; }
 th,td { text-align: left; padding: .75rem .6rem; border-bottom: 1px solid var(--line); vertical-align: top; }
 th { color: var(--quiet); font-size: .875rem; }
@@ -113,10 +122,25 @@ hr { margin: 1.3rem 0; border: 0; border-top: 1px solid var(--line); }
 }
 @media (max-width: 650px) {
   .shell,.login { grid-template-columns: minmax(0,1fr); }
-  aside { gap: 1rem; padding: 1rem; }
+  .shell { display: block; }
+  aside { position: sticky; top: 0; z-index: 2; gap: .65rem; padding: .65rem 1rem; }
+  #menu-toggle { display: block; flex: 0 0 auto; border-color: #64877c; }
+  #sidebar-content { display: none; }
+  aside:has(#menu-toggle[aria-expanded="true"]) #sidebar-content {
+    display: flex; flex-direction: column; gap: .6rem; max-height: 65dvh; overflow: auto;
+  }
   aside nav { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .account { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; padding-top: .4rem; }
   .account-actions { margin-left: auto; }
   .login { margin-top: 2rem; }
   .field-grid { grid-template-columns: 1fr; }
+  button { min-height: 44px; }
+  #view { scroll-margin-top: 75px; }
+  .history-table,.history-table tbody { display: block; }
+  .history-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .history-table tr { display: grid; gap: .4rem; padding: .85rem .25rem; border-bottom: 1px solid var(--line); }
+  .history-table td { display: block; min-width: 0; padding: 0; border: 0; }
+  .history-table td:first-child { font-weight: 700; }
+  .history-table time { color: var(--quiet); white-space: normal; }
+  .template-list > div > .actions { justify-content: flex-start; width: 100%; }
 }

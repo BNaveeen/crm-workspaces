@@ -47,6 +47,7 @@ let tab = "overview";
 let selectedTemplate;
 let historyFilter = "";
 let historyPage = 0;
+let historyMessage = "";
 let draft = [];
 let draftName = "";
 let editingTemplate;
@@ -273,14 +274,24 @@ function renderWorkspaceNavigation() {
 
 function render() {
   const version = ++viewVersion;
-  app.innerHTML = '<div class="shell"><aside>' + brand() + '<nav id="workspace-nav" aria-label="Workspace">' +
+  app.innerHTML = '<div class="shell"><aside><div class="sidebar-header">' + brand() +
+    '<button id="menu-toggle" type="button" aria-expanded="false" aria-controls="sidebar-content">Menu</button></div>' +
+    '<div id="sidebar-content"><nav id="workspace-nav" aria-label="Workspace">' +
     '</nav><div class="account"><div class="account-name">' + escapeHtml(accountName()) + '</div>' +
     '<div class="account-role">' + (membership.can_manage ? "Manager" : "Staff") +
     '</div><div class="account-actions"><button data-tab="profile"' +
     (tab === "profile" ? ' aria-current="page"' : '') + '>Profile</button><button id="signout">Sign out</button></div>' +
     '<a class="switch-store" href="' + workspaceHome + '">Switch workspace</a>' +
     '<div id="account-notice" class="notice" role="status" hidden></div>' +
-    '</div></aside><main class="workspace"><div id="view"></div></main></div>';
+    '</div></div></aside><main class="workspace"><div id="view"></div></main></div>';
+  const menu = app.querySelector("#menu-toggle");
+  menu.onclick = () => menu.setAttribute("aria-expanded", String(menu.getAttribute("aria-expanded") !== "true"));
+  menu.closest("aside").onkeydown = event => {
+    if (event.key === "Escape" && menu.getAttribute("aria-expanded") === "true") {
+      menu.setAttribute("aria-expanded", "false");
+      menu.focus();
+    }
+  };
   renderWorkspaceNavigation();
   app.querySelector('[data-tab="profile"]').onclick = () => navigate("profile");
   app.querySelector("#signout").onclick = event => signOut(event.currentTarget);
@@ -407,20 +418,25 @@ function profileView(view) {
   };
 }
 
-function historyRows(rows) {
+function historyRows(rows, manage = false) {
   if (!rows.length) return '<p class="empty">No submissions to show.</p>';
-  return '<div class="table-scroll"><table><thead><tr><th scope="col">Form</th><th scope="col">Record</th>' +
-    '<th scope="col">Submitted (UK time)</th></tr></thead><tbody>' + rows.map(row => {
+  return '<div class="table-scroll"><table class="history-table" role="table"><thead role="rowgroup"><tr role="row">' +
+    '<th scope="col" role="columnheader">Form</th><th scope="col" role="columnheader">Record</th>' +
+    '<th scope="col" role="columnheader">Submitted (UK time)</th>' +
+    (manage ? '<th scope="col" role="columnheader">Actions</th>' : '') + '</tr></thead><tbody role="rowgroup">' + rows.map(row => {
       const template = templates.find(item => item.id === row.template_id);
       const fields = row.template_fields || template?.fields || [];
       const first = fields.find(field => field.type === "plate" && row.answers[field.id]) ||
         fields.find(field => row.answers[field.id] !== undefined);
       const answers = fields.filter(field => row.answers[field.id] !== undefined).map(field =>
         '<dt>' + escapeHtml(field.label) + '</dt><dd>' + escapeHtml(formatAnswer(row.answers[field.id])) + '</dd>').join("");
-      return '<tr><td>' + escapeHtml(row.template_name || template?.name || "Form") + '</td><td><details><summary>' +
+      return '<tr role="row"><td role="cell">' + escapeHtml(row.template_name || template?.name || "Form") +
+        '</td><td role="cell"><details><summary>' +
         escapeHtml(first ? formatAnswer(row.answers[first.id]) : "View answers") + '</summary><dl>' +
-        (answers || "<dd>No answers recorded</dd>") + '</dl></details></td><td><time datetime="' +
-        escapeHtml(row.submitted_at) + '">' + formatter.format(new Date(row.submitted_at)) + '</time></td></tr>';
+        (answers || "<dd>No answers recorded</dd>") + '</dl></details></td><td role="cell"><time datetime="' +
+        escapeHtml(row.submitted_at) + '">' + formatter.format(new Date(row.submitted_at)) + '</time></td>' +
+        (manage ? '<td role="cell"><div class="actions history-actions"><button data-record-edit="' + escapeHtml(row.id) +
+          '">Edit</button><button class="danger" data-record-delete="' + escapeHtml(row.id) + '">Delete</button></div></td>' : '') + '</tr>';
     }).join("") + '</tbody></table></div>';
 }
 
@@ -431,8 +447,8 @@ function formatAnswer(value) {
 }
 
 function historyQuery() {
-  const columns = "id,template_id,submitted_at,answers";
-  return db.from("shop_submissions").select(columns + ",template_name,template_fields").eq("store_id", store.id)
+  return db.from("shop_submissions").select("id,template_id,submitted_at,answers,template_name,template_fields,edit_revision,unique_year")
+    .eq("store_id", store.id).is("deleted_at", null)
     .order("submitted_at", { ascending: false }).order("id", { ascending: false });
 }
 
@@ -459,31 +475,47 @@ function templateOptions(selected) {
     (item.id === selected ? " selected" : "") + '>' + escapeHtml(item.name) + '</option>').join("");
 }
 
-function inputField(field) {
+function inputField(field, value, editing = false) {
   const label = escapeHtml(field.label);
   if (field.type === "label") return '<p class="form-label">' + label + '</p>';
   const required = field.required ? " required" : "";
   const name = ' name="' + escapeHtml(field.id) + '"' + required;
+  const requiredMark = field.required ? ' <span class="required">*</span>' : '';
   let input;
-  if (field.type === "select" || field.type === "list") {
-    const multi = field.type === "list";
-    input = '<select' + name + (multi ? ' multiple size="' + Math.min(field.options.length, 5) + '"' : '') + '>' +
-      (multi ? '' : '<option value="">Choose an option</option>') +
-      field.options.map(value => '<option>' + escapeHtml(value) + '</option>').join("") + '</select>';
+  if (field.type === "list") {
+    const selected = new Set(Array.isArray(value) ? value : []);
+    return '<fieldset class="choice-list"><legend>' + label + requiredMark + '</legend>' +
+      field.options.map(option => '<label class="check"><input type="checkbox" name="' + escapeHtml(field.id) +
+        '" value="' + escapeHtml(option) + '"' + (selected.has(option) ? ' checked' : '') + '><span>' +
+        escapeHtml(option) + '</span></label>').join("") + '</fieldset>';
+  } else if (field.type === "select") {
+    input = '<select' + name + '><option value="">Choose an option</option>' +
+      field.options.map(option => '<option value="' + escapeHtml(option) + '"' +
+        (value === option ? ' selected' : '') + '>' + escapeHtml(option) + '</option>').join("") + '</select>';
   } else if (field.type === "textarea") {
-    input = '<textarea' + name + ' maxlength="1000" rows="3"></textarea>';
+    input = '<textarea' + name + ' maxlength="1000" rows="3">' + escapeHtml(value) + '</textarea>';
   } else if (field.type === "checkbox") {
-    input = '<input type="checkbox"' + name + '>';
-    return '<label class="check">' + input + '<span>' + label + (field.required ? ' <span class="required">*</span>' : '') + '</span></label>';
+    input = '<input type="checkbox"' + name + (value === true ? ' checked' : '') + '>';
+    return '<label class="check">' + input + '<span>' + label + requiredMark + '</span></label>';
   } else {
     const type = ["number", "date"].includes(field.type) ? field.type : "text";
     const extras = field.type === "plate" ? ' autocapitalize="characters" spellcheck="false" maxlength="30" placeholder="AB12 CDE"' :
-      type === "number" ? ' step="any"' : type === "date" ? ' value="' + todayForDateInput() + '"' :
-      ' maxlength="1000"';
-    input = '<input type="' + type + '"' + name + extras + '>';
+      type === "number" ? ' step="any"' : type === "text" ? ' maxlength="1000"' : '';
+    const initial = type === "date" && !editing ? todayForDateInput() : value;
+    input = '<input type="' + type + '"' + name + extras + ' value="' + escapeHtml(initial) + '">';
   }
-  return '<label>' + label + (field.required ? ' <span class="required">*</span>' : '') + input +
-    (field.type === "list" ? '<small>Hold Ctrl or Command to choose multiple options.</small>' : '') + '</label>';
+  return '<label>' + label + requiredMark + input + '</label>';
+}
+
+function formAnswers(form, fields) {
+  const formData = new FormData(form);
+  return Object.fromEntries(fields.filter(field => field.type !== "label").map(field => {
+    const value = formData.get(field.id);
+    if (field.type === "list") return [field.id, formData.getAll(field.id)];
+    if (field.type === "checkbox") return [field.id, formData.has(field.id)];
+    if (field.type === "number") return [field.id, value === "" ? null : Number(value)];
+    return [field.id, value];
+  }));
 }
 
 function submitView(view) {
@@ -497,7 +529,8 @@ function submitView(view) {
   renderWorkspaceNavigation();
   view.innerHTML += '<section class="panel narrow"><label for="template">Form template</label>' +
     '<select id="template">' + templateOptions(selectedTemplate) + '</select><hr><h2>' + escapeHtml(template.name) + '</h2>' +
-    '<form id="submission">' + template.fields.map(inputField).join("") +
+    (template.annual_uniqueness ? '<p>Unique answers can be recorded once per calendar year (UK time).</p>' : '') +
+    '<form id="submission">' + template.fields.map(field => inputField(field)).join("") +
     '<div class="notice" role="status" hidden></div><button type="submit" class="primary">Submit form</button></form></section>';
   view.querySelector("#template").onchange = event => {
     selectedTemplate = event.target.value;
@@ -506,14 +539,7 @@ function submitView(view) {
   const form = view.querySelector("#submission");
   form.onsubmit = event => {
     event.preventDefault();
-    const formData = new FormData(form);
-    const answers = Object.fromEntries(template.fields.filter(field => field.type !== "label").map(field => {
-      const value = formData.get(field.id);
-      if (field.type === "list") return [field.id, formData.getAll(field.id)];
-      if (field.type === "checkbox") return [field.id, formData.has(field.id)];
-      if (field.type === "number") return [field.id, value === "" ? null : Number(value)];
-      return [field.id, value];
-    }));
+    const answers = formAnswers(form, template.fields);
     perform(form, async () => check(await db.rpc("shop_submit", {
       p_template: template.id, p_answers: answers,
       ...(template.revision ? { p_revision: template.revision } : {})
@@ -801,6 +827,7 @@ function renderFields(form) {
 
 async function historyView(view) {
   view.innerHTML = heading("Submission history", "Filter by template and expand a record to view its answers.") +
+    '<div id="history-editor" hidden></div><p class="notice" id="history-notice" role="status" hidden></p>' +
     '<section class="panel"><label for="filter">Form template</label><select id="filter"><option value="">All templates</option>' +
     templateOptions(historyFilter) + '</select><div id="history-results" aria-live="polite"><p>Loading submissions…</p></div></section>';
   view.querySelector("#filter").onchange = event => {
@@ -814,12 +841,75 @@ async function historyView(view) {
   const offset = historyPage * PAGE_SIZE;
   const rows = check(await query.range(offset, offset + PAGE_SIZE));
   if (!view.isConnected) return;
+  if (!rows.length && historyPage > 0) {
+    historyPage--;
+    render();
+    return;
+  }
   const results = view.querySelector("#history-results");
-  results.innerHTML = historyRows(rows.slice(0, PAGE_SIZE)) + '<div class="pagination"><button id="previous"' +
+  const notice = view.querySelector("#history-notice");
+  if (historyMessage) {
+    showMessage(notice, historyMessage, "success");
+    historyMessage = "";
+  }
+  results.innerHTML = historyRows(rows.slice(0, PAGE_SIZE), membership.can_manage) + '<div class="pagination"><button id="previous"' +
     (historyPage === 0 ? ' disabled' : '') + '>Previous</button><span>Page ' + (historyPage + 1) + '</span><button id="next"' +
     (rows.length <= PAGE_SIZE ? ' disabled' : '') + '>Next</button></div>';
   results.querySelector("#previous").onclick = () => { historyPage--; render(); };
   results.querySelector("#next").onclick = () => { historyPage++; render(); };
+  results.querySelectorAll("[data-record-edit]").forEach(button => {
+    button.onclick = () => editSubmission(view, rows.find(row => row.id === button.dataset.recordEdit), button);
+  });
+  results.querySelectorAll("[data-record-delete]").forEach(button => {
+    button.onclick = async () => {
+      const row = rows.find(item => item.id === button.dataset.recordDelete);
+      const note = row.unique_year ? " Its unique answers can then be recorded again for " + row.unique_year + "." :
+        " Its unique answers can then be recorded again.";
+      if (!window.confirm("Delete this submission from the workspace history?" + note)) return;
+      button.disabled = true;
+      showMessage(notice, "");
+      try {
+        check(await db.rpc("shop_delete_submission", { p_submission: row.id, p_expected: row.edit_revision }));
+        if (!view.isConnected) return;
+        historyMessage = "Submission deleted.";
+        navigate("history");
+      } catch (error) {
+        if (view.isConnected) showMessage(notice, error.message || "Could not delete the submission.");
+      } finally {
+        button.disabled = false;
+      }
+    };
+  });
+}
+
+function editSubmission(view, row, opener) {
+  const editor = view.querySelector("#history-editor");
+  const fields = row.template_fields;
+  editor.hidden = false;
+  editor.className = "panel narrow";
+  editor.innerHTML = '<h2 tabindex="-1">Edit submission</h2><p>' + escapeHtml(row.template_name) + ' · ' +
+    formatter.format(new Date(row.submitted_at)) + '</p>' +
+    (row.unique_year ? '<p>Unique answers are checked against the original ' + row.unique_year + ' offer year.</p>' : '') +
+    '<form>' + fields.map(field => inputField(field, row.answers[field.id], true)).join("") +
+    '<div class="notice" role="status" hidden></div><div class="actions">' +
+    '<button class="primary" type="submit">Save changes</button><button type="button" id="cancel-record">Cancel</button></div></form>';
+  editor.querySelector("h2").focus();
+  editor.querySelector("#cancel-record").onclick = () => {
+    editor.hidden = true;
+    editor.replaceChildren();
+    opener.focus();
+  };
+  const form = editor.querySelector("form");
+  form.onsubmit = event => {
+    event.preventDefault();
+    const answers = formAnswers(form, fields);
+    perform(form, async () => check(await db.rpc("shop_edit_submission", {
+      p_submission: row.id, p_expected: row.edit_revision, p_answers: answers
+    })), () => {
+      historyMessage = "Submission updated.";
+      navigate("history");
+    });
+  };
 }
 
 if (db) {
@@ -842,6 +932,7 @@ if (db) {
     selectedTemplate = undefined;
     historyFilter = "";
     historyPage = 0;
+    historyMessage = "";
     tab = "overview";
     setTimeout(() => {
       if (version !== viewVersion) return;
