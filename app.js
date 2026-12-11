@@ -531,7 +531,24 @@ function submitView(view) {
     '<select id="template">' + templateOptions(selectedTemplate) + '</select><hr><h2>' + escapeHtml(template.name) + '</h2>' +
     (template.annual_uniqueness ? '<p>Unique answers can be recorded once per calendar year (UK time).</p>' : '') +
     '<form id="submission">' + template.fields.map(field => inputField(field)).join("") +
-    '<div class="notice" role="status" hidden></div><button type="submit" class="primary">Submit form</button></form></section>';
+    '<div class="notice" role="status" hidden></div><button type="submit" class="primary">Submit form</button></form></section>' +
+    '<section class="panel" aria-labelledby="form-recent-title"><h2 id="form-recent-title">Last 5 submissions</h2>' +
+    '<div id="form-recent"></div></section>';
+  const recent = view.querySelector("#form-recent");
+  let recentRequest = 0;
+  async function refreshRecent() {
+    const request = ++recentRequest;
+    recent.innerHTML = '<p role="status">Loading submissions…</p>';
+    try {
+      const rows = check(await historyQuery().eq("template_id", template.id).limit(5));
+      if (recent.isConnected && request === recentRequest) recent.innerHTML = historyRows(rows);
+    } catch {
+      if (!recent.isConnected || request !== recentRequest) return;
+      recent.innerHTML = '<p role="status">Recent submissions could not be loaded.</p><button type="button">Retry</button>';
+      recent.querySelector("button").onclick = refreshRecent;
+    }
+  }
+  void refreshRecent();
   view.querySelector("#template").onchange = event => {
     selectedTemplate = event.target.value;
     submitView(view);
@@ -549,6 +566,7 @@ function submitView(view) {
       form.reset();
       showMessage(form.querySelector(".notice"), "Submission saved.", "success");
       form.querySelector("input, select, textarea")?.focus();
+      void refreshRecent();
     });
   };
 }
