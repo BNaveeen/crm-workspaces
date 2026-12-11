@@ -398,6 +398,7 @@ function profileView(view) {
       '<div id="staff-invite-result" class="store-share" hidden><p id="staff-invite-instructions"></p>' +
       '<label class="store-share">Invitation code<input id="staff-invite-code" readonly autocomplete="off" spellcheck="false"></label>' +
       '<div class="actions store-share"><button id="copy-invite" type="button">Copy invitation</button></div>' +
+      '<label id="manual-invite" class="store-share" hidden>Full invitation<textarea rows="5" readonly spellcheck="false"></textarea></label>' +
       '<div id="copy-invite-status" class="notice" role="status" hidden></div></div></section>' : '') +
     '<section class="panel narrow"><h2>Display name</h2><form id="profile-name">' +
     '<label>Name<input name="display-name" maxlength="100" autocomplete="name"></label>' +
@@ -439,22 +440,49 @@ function profileView(view) {
     const codeInput = view.querySelector("#staff-invite-code");
     const instructions = view.querySelector("#staff-invite-instructions");
     const copyStatus = view.querySelector("#copy-invite-status");
-    view.querySelector("#copy-invite").onclick = async () => {
+    const copyButton = view.querySelector("#copy-invite");
+    const manual = view.querySelector("#manual-invite");
+    const message = manual.querySelector("textarea");
+    codeInput.onclick = () => codeInput.select();
+    copyButton.onclick = async () => {
       const signInUrl = new URL(storeLink(store.slug), pageUrl.origin).href;
+      message.value = "Invitation code: " + codeInput.value + "\n\n" + instructions.textContent + "\n" + signInUrl;
+      let copied = false;
       try {
-        await navigator.clipboard.writeText(instructions.textContent + "\n" + signInUrl + "\nInvitation code: " + codeInput.value);
-        showMessage(copyStatus, "Invitation copied.", "success");
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(message.value);
+          copied = true;
+        }
       } catch {
-        codeInput.focus();
-        codeInput.select();
-        showMessage(copyStatus, "Copy the selected code and share it with the workspace’s sign-in link.");
+        // Use the selected text below if the browser restricts clipboard access.
+      }
+      if (!copyButton.isConnected || resultPanel.hidden) return;
+      if (!copied) {
+        manual.hidden = false;
+        message.focus();
+        message.select();
+        message.setSelectionRange(0, message.value.length);
+        try {
+          copied = document.execCommand("copy");
+        } catch {
+          // Keep the full invitation visible and selected for manual copying.
+        }
+      }
+      if (copied) {
+        if (!manual.hidden) copyButton.focus();
+        manual.hidden = true;
+        showMessage(copyStatus, "Invitation copied.", "success");
+      } else {
+        showMessage(copyStatus, "Automatic copying was blocked. Copy the selected full invitation, including the code.");
       }
     };
     inviteForm.onsubmit = event => {
       event.preventDefault();
       const email = inviteForm.elements["staff-email"].value.trim();
       resultPanel.hidden = true;
+      manual.hidden = true;
       codeInput.value = "";
+      message.value = "";
       showMessage(copyStatus, "");
       perform(inviteForm, async () => check(await db.rpc("shop_create_staff_invitation", {
         p_store: store.id, p_email: email
