@@ -391,6 +391,14 @@ function profileView(view) {
       '<div class="notice" role="status" hidden></div><button type="submit" class="primary">Save workspace name</button></form>' +
       '<label class="store-share">Workspace sign-in link<input id="store-sign-in-link" readonly value="' +
       escapeHtml(new URL(storeLink(store.slug), pageUrl.origin).href) + '"></label></section>' : '') +
+    (membership.can_manage ? '<section class="panel narrow"><h2>Invite staff</h2>' +
+      '<p>Generate a single-use code for a new staff member. The code expires in 24 hours.</p>' +
+      '<form id="staff-invite"><label>Staff email<input name="staff-email" type="email" maxlength="254" required></label>' +
+      '<div class="notice" role="status" hidden></div><button type="submit" class="primary">Generate invitation code</button></form>' +
+      '<div id="staff-invite-result" class="store-share" hidden><p id="staff-invite-instructions"></p>' +
+      '<label class="store-share">Invitation code<input id="staff-invite-code" readonly autocomplete="off" spellcheck="false"></label>' +
+      '<div class="actions store-share"><button id="copy-invite" type="button">Copy invitation</button></div>' +
+      '<div id="copy-invite-status" class="notice" role="status" hidden></div></div></section>' : '') +
     '<section class="panel narrow"><h2>Display name</h2><form id="profile-name">' +
     '<label>Name<input name="display-name" maxlength="100" autocomplete="name"></label>' +
     '<div class="notice" role="status" hidden></div><button type="submit" class="primary">Save name</button></form></section>' +
@@ -421,6 +429,42 @@ function profileView(view) {
         if (input.value.trim() === name) input.value = saved.store_name;
         signInLink.value = new URL(storeLink(saved.slug), pageUrl.origin).href;
         showMessage(storeForm.querySelector(".notice"), "Workspace name saved.", "success");
+      });
+    };
+  }
+
+  const inviteForm = view.querySelector("#staff-invite");
+  if (inviteForm) {
+    const resultPanel = view.querySelector("#staff-invite-result");
+    const codeInput = view.querySelector("#staff-invite-code");
+    const instructions = view.querySelector("#staff-invite-instructions");
+    const copyStatus = view.querySelector("#copy-invite-status");
+    view.querySelector("#copy-invite").onclick = async () => {
+      const signInUrl = new URL(storeLink(store.slug), pageUrl.origin).href;
+      try {
+        await navigator.clipboard.writeText(instructions.textContent + "\n" + signInUrl + "\nInvitation code: " + codeInput.value);
+        showMessage(copyStatus, "Invitation copied.", "success");
+      } catch {
+        codeInput.focus();
+        codeInput.select();
+        showMessage(copyStatus, "Copy the selected code and share it with the workspace’s sign-in link.");
+      }
+    };
+    inviteForm.onsubmit = event => {
+      event.preventDefault();
+      const email = inviteForm.elements["staff-email"].value.trim();
+      resultPanel.hidden = true;
+      codeInput.value = "";
+      showMessage(copyStatus, "");
+      perform(inviteForm, async () => check(await db.rpc("shop_create_staff_invitation", {
+        p_store: store.id, p_email: email
+      })), code => {
+        instructions.textContent = "Open the workspace sign-in link, choose Create account and use " + email + ".";
+        codeInput.value = code;
+        resultPanel.hidden = false;
+        showMessage(inviteForm.querySelector(".notice"), "Invitation code generated.", "success");
+        codeInput.focus();
+        codeInput.select();
       });
     };
   }
