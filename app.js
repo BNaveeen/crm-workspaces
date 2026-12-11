@@ -118,24 +118,78 @@ function check(result) {
 }
 
 function login() {
-  app.innerHTML = '<main class="login"><section class="login-brand">' + brand() + '</section>' +
+  app.innerHTML = '<main class="login auth-shell"><section class="login-brand">' + brand() +
+    '<div class="auth-art" aria-hidden="true"><div class="auth-orbit"></div><div class="auth-sheet auth-sheet-back"></div>' +
+    '<div class="auth-sheet auth-sheet-front"><i></i><i></i><i></i><span>✓</span></div></div></section>' +
     '<section class="login-card"><h1>Staff sign in</h1><p>Use your account to open the workspace.</p>' +
     '<form id="login"><label>Email<input name="email" type="email" autocomplete="username" required></label>' +
     '<label>Password<input name="password" type="password" autocomplete="current-password" required></label>' +
     '<div class="notice" role="status" hidden></div><div class="actions"><button type="submit" class="primary">Sign in</button>' +
-    (storeSlug ? '<a href="' + workspaceHome + '">Use a different workspace</a>' : '') + '</div></form></section></main>';
+    (storeSlug ? '<a href="' + workspaceHome + '">Use a different workspace</a>' : '') + '</div></form>' +
+    '<div class="auth-secondary"><span>New staff member?</span> <button id="open-signup" type="button">Create account</button></div></section></main>';
   const form = document.querySelector("#login");
   if (!db) {
     showMessage(form.querySelector(".notice"), configured
       ? "Supabase could not start. Check the connection and configuration."
       : "Connect your Supabase project in dist/config.js to enable sign-in.");
     form.querySelector("button").disabled = true;
+    app.querySelector("#open-signup").disabled = true;
     return;
   }
+  app.querySelector("#open-signup").onclick = signUpView;
   form.onsubmit = event => {
     event.preventDefault();
     const { email, password } = Object.fromEntries(new FormData(form));
     perform(form, async () => check(await db.auth.signInWithPassword({ email: email.trim(), password })), () => {});
+  };
+}
+
+function signUpView() {
+  const card = app.querySelector(".login-card");
+  card.innerHTML = heading("Create account", storeSlug
+    ? "Use the single-use invitation code issued for your email address."
+    : "Open your workspace’s sign-in link to create an account using an invitation code.") +
+    (storeSlug ? '<form id="signup"><label>Display name<input name="name" autocomplete="name" maxlength="100" required></label>' +
+      '<label>Email<input name="email" type="email" autocomplete="email" maxlength="254" required></label>' +
+      '<label>Invitation code<input name="code" autocomplete="off" spellcheck="false" autocapitalize="off" maxlength="32" required></label>' +
+      '<label>Password<input name="password" type="password" autocomplete="new-password" minlength="12" required>' +
+      '<small>Use at least 12 characters.</small></label>' +
+      '<label>Confirm password<input name="confirmation" type="password" autocomplete="new-password" required></label>' +
+      '<div class="notice" role="status" hidden></div><button type="submit" class="primary">Create account</button></form>' : '') +
+    '<div class="auth-secondary"><button id="back-to-login" type="button">Back to sign in</button></div>';
+  card.querySelector("h1").focus();
+  card.querySelector("#back-to-login").onclick = () => {
+    login();
+    app.querySelector('#login [name="email"]').focus();
+  };
+  const form = card.querySelector("#signup");
+  if (!form) return;
+  form.onsubmit = event => {
+    event.preventDefault();
+    const { name, email, code, password, confirmation } = Object.fromEntries(new FormData(form));
+    if (password !== confirmation) {
+      showMessage(form.querySelector(".notice"), "The passwords do not match.");
+      return;
+    }
+    perform(form, async () => {
+      const endpoint = new URL("/functions/v1/create-workspace-user", config.url);
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers: { apikey: config.publishableKey, "Content-Type": "application/json" },
+        body: JSON.stringify({ slug: storeSlug, name: name.trim(), email: email.trim(), code: code.trim(), password })
+      });
+      const result = await response.json().catch(() => null);
+      if (!response.ok || response.status !== 201) {
+        throw new Error(result?.message && response.status !== 404 && response.status !== 401
+          ? result.message : "Account creation is temporarily unavailable. Contact your workspace administrator.");
+      }
+    }, () => {
+      login();
+      const signIn = app.querySelector("#login");
+      signIn.elements.email.value = email.trim();
+      showMessage(signIn.querySelector(".notice"), "Account created. Sign in with your new password.", "success");
+      signIn.elements.password.focus();
+    });
   };
 }
 
