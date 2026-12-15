@@ -650,14 +650,36 @@ function loadOcr() {
   return ocrLibrary;
 }
 
+async function prepareOcrImage(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const image = new Image();
+    image.src = url;
+    await image.decode();
+    const canvas = document.createElement("canvas");
+    const scale = Math.min(1, 2500 / Math.max(image.naturalWidth, image.naturalHeight));
+    canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+    const context = canvas.getContext("2d");
+    context.fillStyle = "white";
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(image, 0, 0, canvas.width, canvas.height);
+    return canvas;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
 function connectPhotoText(form) {
   form.querySelectorAll("[data-photo-text]").forEach(group => {
     const field = group.querySelector("textarea, input:not([type=file])");
     const status = group.querySelector("[role=status]");
+    const results = group.querySelector("[data-ocr-results]");
     const controls = [...group.querySelectorAll("button[data-photo]")];
     let request = 0;
     form.addEventListener("reset", () => {
       request++;
+      if (results.open) results.close();
       controls.forEach(button => { button.disabled = false; });
       showMessage(status, "");
     });
@@ -689,26 +711,16 @@ function connectPhotoText(form) {
           if (!current()) return;
           worker = await engine.createWorker("eng");
           if (!current()) return;
-          if (group.dataset.photoText === "plate") {
-            await worker.setParameters({
-              tessedit_pageseg_mode: engine.PSM.SINGLE_LINE,
-              tessedit_char_whitelist: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 -"
-            });
-          }
-          const { data } = await worker.recognize(file);
+          const image = await prepareOcrImage(file);
           if (!current()) return;
-          const raw = data.text.trim();
-          const recognized = field.tagName === "TEXTAREA" ? raw : raw.replace(/\s+/g, " ");
+          await worker.setParameters({ tessedit_pageseg_mode: engine.PSM.SPARSE_TEXT });
+          const { data } = await worker.recognize(image);
+          if (!current()) return;
+          const recognized = data.text.trim();
           if (!recognized) {
             showMessage(status, "No text was found. Try a clearer image or enter the text.");
-          } else if (field.value !== original) {
-            showMessage(status, "You changed the field while it was scanning. Your text was kept.");
           } else {
-            field.value = recognized.slice(0, field.maxLength);
-            field.focus();
-            showMessage(status, recognized.length > field.maxLength
-              ? "The result was shortened to fit this field. Review it before saving."
-              : "Text added. Check it before saving.", "success");
+            chooseOcrText(group, field, status, recognized, original);
           }
         } catch {
           if (current()) showMessage(status, "Could not read the image. Try a clear JPEG or PNG, or enter the text.");
@@ -721,8 +733,52 @@ function connectPhotoText(form) {
   });
 }
 
+function chooseOcrText(group, field, status, recognized, original) {
+  const dialog = group.querySelector("[data-ocr-results]");
+  const text = dialog.querySelector("textarea");
+  const lines = dialog.querySelector("[data-ocr-lines]");
+  const selection = dialog.querySelector("[data-use-selection]");
+  const all = dialog.querySelector("[data-use-all]");
+  const hint = dialog.querySelector("[data-ocr-hint]");
+  text.value = recognized;
+  lines.replaceChildren();
+  hint.textContent = "";
+  function insert(value) {
+    const chosen = value.trim();
+    if (!chosen) {
+      hint.textContent = "Highlight the text you want to use first.";
+      text.focus();
+      return;
+    }
+    dialog.close();
+    if (field.value !== original) {
+      showMessage(status, "You changed the field while it was scanning. Your text was kept.");
+      return;
+    }
+    const result = field.tagName === "TEXTAREA" ? chosen : chosen.replace(/\s+/g, " ");
+    field.value = result.slice(0, field.maxLength);
+    field.focus();
+    showMessage(status, result.length > field.maxLength
+      ? "The result was shortened to fit this field. Review it before saving."
+      : "Text added. Check it before saving.", "success");
+  }
+  for (const line of recognized.split(/\r?\n/).map(value => value.trim()).filter(Boolean)) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = line;
+    button.onclick = () => insert(line);
+    lines.append(button);
+  }
+  selection.onclick = () => insert(text.value.slice(text.selectionStart, text.selectionEnd));
+  all.hidden = group.dataset.photoText === "plate";
+  all.onclick = () => insert(text.value);
+  dialog.querySelector("[data-close-ocr]").onclick = () => dialog.close();
+  showMessage(status, "");
+  dialog.showModal();
+}
+
 async function capturePhoto(group, picker, status) {
-  const preview = group.querySelector("dialog");
+  const preview = group.querySelector(".photo-preview");
   if (!preview.showModal || typeof DataTransfer !== "function") {
     picker.click();
     return;
@@ -823,6 +879,14 @@ function inputField(field, value, editing = false) {
     '<video autoplay muted playsinline aria-label="Live camera preview"></video>' +
     '<div class="actions photo-actions"><button type="button" data-shutter disabled>Take photo</button>' +
     '<button type="button" data-cancel>Cancel</button></div></dialog>' +
+    '<dialog class="photo-preview ocr-results" data-ocr-results aria-label="Detected text for ' + label + '">' +
+    '<h2>Detected text</h2><p>Tap a line, or highlight part of the text below.</p>' +
+    '<div class="ocr-lines" data-ocr-lines aria-label="Detected lines"></div>' +
+    '<label>Full OCR result<textarea rows="5" readonly></textarea></label>' +
+    '<p data-ocr-hint role="status"></p><div class="actions">' +
+    '<button type="button" data-use-selection>Use selected text</button>' +
+    '<button type="button" data-use-all>Use all text</button>' +
+    '<button type="button" data-close-ocr>Cancel</button></div></dialog>' +
     '<div role="status" class="notice" data-field-status hidden></div></div>';
 }
 
@@ -1143,6 +1207,7 @@ async function showVersions(view, template, message = "") {
           formatter.format(new Date(version.saved_at)) +
           escapeHtml(source) + '</small><ul>' + version.fields.map(field => '<li>' + escapeHtml(field.label) + ' · ' +
             escapeHtml(types[field.type]) + (field.required ? ' · Required' : '') + (field.unique ? ' · Unique' : '') +
+            (field.ocr === true && photoTextFields.has(field.type) ? ' · Photo OCR enabled' : '') +
             (field.options?.length ? '<small>' + escapeHtml(field.options.join(", ")) + '</small>' : '') + '</li>').join("") +
           '</ul></details>' + (current ? '' : '<button data-restore="' + version.revision +
             '">Restore version ' + version.revision + '</button>') + '</div>';
