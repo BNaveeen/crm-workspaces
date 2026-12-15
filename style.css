@@ -135,6 +135,13 @@ hr { margin: 1.3rem 0; border: 0; border-top: 1px solid var(--line); }
 .field-grid + label,.field-actions { margin-top: .8rem; }
 .field-actions { justify-content: flex-start; }
 .field-controls { display: flex; flex-wrap: wrap; gap: .5rem; margin-left: auto; }
+.photo-actions { margin-top: .55rem; }
+.photo-preview { width: min(32rem, calc(100vw - 2rem)); padding: 1rem; border: 0; border-radius: 1rem; }
+.photo-preview::backdrop { background: rgb(0 0 0 / 65%); }
+.photo-preview video { display: block; width: 100%; max-height: 65vh; background: #172322; border-radius: .5rem; }
+[data-photo-text] input[type="file"][hidden] { display: none; }
+[data-attachment] input[type="file"][hidden] { display: none; }
+.notice[data-kind="progress"] { color: #155847; background: #e4f3eb; }
 @media (prefers-reduced-motion: no-preference) {
   button, input, select, textarea { transition: background-color .16s, border-color .16s, box-shadow .16s, transform .16s; }
   button:not(:disabled):active { transform: translateY(1px); }

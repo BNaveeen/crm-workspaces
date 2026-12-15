@@ -20,8 +20,10 @@ try {
 const types = {
   text: "Text box", plate: "Vehicle registration", textarea: "Long text",
   select: "Dropdown", list: "Multi-select list", number: "Number",
-  date: "Date", checkbox: "Checkbox", label: "Display label"
+  date: "Date", checkbox: "Checkbox", attachment: "File attachment", label: "Display label"
 };
+const attachmentBucket = "submission-attachments";
+const uploadedFiles = new WeakMap();
 const tabs = { overview: "Overview", submit: "Submit form", templates: "Templates", history: "Submission history", profile: "Profile" };
 const icons = { overview: "▦", submit: "⊕", templates: "▤", history: "◷" };
 const formatter = new Intl.DateTimeFormat("en-GB", {
@@ -99,7 +101,7 @@ function showMessage(node, message, kind = "error") {
 
 async function perform(form, action, onSuccess) {
   const button = form.querySelector('[type="submit"]');
-  const notice = form.querySelector(".notice");
+  const notice = form.querySelector(".notice:not([data-field-status])");
   button.disabled = true;
   showMessage(notice, "");
   try {
@@ -554,8 +556,14 @@ function historyRows(rows, manage = false) {
       const fields = row.template_fields || template?.fields || [];
       const first = fields.find(field => field.type === "plate" && row.answers[field.id]) ||
         fields.find(field => row.answers[field.id] !== undefined);
-      const answers = fields.filter(field => row.answers[field.id] !== undefined).map(field =>
-        '<dt>' + escapeHtml(field.label) + '</dt><dd>' + escapeHtml(formatAnswer(row.answers[field.id])) + '</dd>').join("");
+      const answers = fields.filter(field => row.answers[field.id] !== undefined).map(field => {
+        const value = row.answers[field.id];
+        const content = field.type === "attachment" && value?.path
+          ? '<button type="button" data-download-file="' + escapeHtml(value.path) + '" data-file-name="' +
+            escapeHtml(value.name) + '">Download ' + escapeHtml(value.name) + '</button><span role="status"></span>'
+          : escapeHtml(formatAnswer(value));
+        return '<dt>' + escapeHtml(field.label) + '</dt><dd>' + content + '</dd>';
+      }).join("");
       return '<tr role="row"><td role="cell">' + escapeHtml(row.template_name || template?.name || "Form") +
         '</td><td role="cell"><details><summary>' +
         escapeHtml(first ? formatAnswer(row.answers[first.id]) : "View answers") + '</summary><dl>' +
@@ -568,9 +576,31 @@ function historyRows(rows, manage = false) {
 
 function formatAnswer(value) {
   if (Array.isArray(value)) return value.join(", ");
+  if (value?.path && value?.name) return value.name;
   if (typeof value === "boolean") return value ? "Yes" : "No";
   return value;
 }
+
+app.addEventListener("click", async event => {
+  const button = event.target.closest("[data-download-file]");
+  if (!button) return;
+  const status = button.nextElementSibling;
+  button.disabled = true;
+  status.textContent = "";
+  try {
+    const file = check(await db.storage.from(attachmentBucket).download(button.dataset.downloadFile));
+    const url = URL.createObjectURL(file);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = button.dataset.fileName;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  } catch {
+    status.textContent = " Could not download this file. Please retry.";
+  } finally {
+    button.disabled = false;
+  }
+});
 
 function historyQuery() {
   return db.from("shop_submissions").select("id,template_id,submitted_at,answers,template_name,template_fields,edit_revision,unique_year")
@@ -601,12 +631,163 @@ function templateOptions(selected) {
     (item.id === selected ? " selected" : "") + '>' + escapeHtml(item.name) + '</option>').join("");
 }
 
+const photoTextFields = new Set(["text", "textarea", "plate"]);
+let ocrLibrary;
+
+function loadOcr() {
+  if (!ocrLibrary) {
+    ocrLibrary = new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = "https://cdn.jsdelivr.net/npm/tesseract.js@6.0.1/dist/tesseract.min.js";
+      script.onload = () => window.Tesseract?.createWorker ? resolve(window.Tesseract) : reject();
+      script.onerror = reject;
+      document.head.append(script);
+    }).catch(error => {
+      ocrLibrary = undefined;
+      throw error;
+    });
+  }
+  return ocrLibrary;
+}
+
+function connectPhotoText(form) {
+  form.querySelectorAll("[data-photo-text]").forEach(group => {
+    const field = group.querySelector("textarea, input:not([type=file])");
+    const status = group.querySelector("[role=status]");
+    const controls = [...group.querySelectorAll("button[data-photo]")];
+    let request = 0;
+    form.addEventListener("reset", () => {
+      request++;
+      controls.forEach(button => { button.disabled = false; });
+      showMessage(status, "");
+    });
+    controls.forEach(button => {
+      const picker = group.querySelector('input[data-picker="' + button.dataset.photo + '"]');
+      button.onclick = () => {
+        if (button.dataset.photo === "camera" && navigator.mediaDevices?.getUserMedia) {
+          void capturePhoto(group, picker, status);
+        } else {
+          picker.click();
+        }
+      };
+      picker.onchange = async () => {
+        const file = picker.files[0];
+        picker.value = "";
+        if (!file) return;
+        if (file.size > 15 * 1024 * 1024) {
+          showMessage(status, "Choose an image smaller than 15 MB.");
+          return;
+        }
+        const scan = ++request;
+        const original = field.value;
+        const current = () => group.isConnected && request === scan;
+        controls.forEach(control => { control.disabled = true; });
+        showMessage(status, "Reading the image…", "progress");
+        let worker;
+        try {
+          const engine = await loadOcr();
+          if (!current()) return;
+          worker = await engine.createWorker("eng");
+          if (!current()) return;
+          if (group.dataset.photoText === "plate") {
+            await worker.setParameters({
+              tessedit_pageseg_mode: engine.PSM.SINGLE_LINE,
+              tessedit_char_whitelist: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 -"
+            });
+          }
+          const { data } = await worker.recognize(file);
+          if (!current()) return;
+          const raw = data.text.trim();
+          const recognized = field.tagName === "TEXTAREA" ? raw : raw.replace(/\s+/g, " ");
+          if (!recognized) {
+            showMessage(status, "No text was found. Try a clearer image or enter the text.");
+          } else if (field.value !== original) {
+            showMessage(status, "You changed the field while it was scanning. Your text was kept.");
+          } else {
+            field.value = recognized.slice(0, field.maxLength);
+            field.focus();
+            showMessage(status, recognized.length > field.maxLength
+              ? "The result was shortened to fit this field. Review it before saving."
+              : "Text added. Check it before saving.", "success");
+          }
+        } catch {
+          if (current()) showMessage(status, "Could not read the image. Try a clear JPEG or PNG, or enter the text.");
+        } finally {
+          if (current()) controls.forEach(control => { control.disabled = false; });
+          if (worker) await worker.terminate().catch(() => {});
+        }
+      };
+    });
+  });
+}
+
+async function capturePhoto(group, picker, status) {
+  const preview = group.querySelector("dialog");
+  if (!preview.showModal || typeof DataTransfer !== "function") {
+    picker.click();
+    return;
+  }
+  const video = preview.querySelector("video");
+  const shutter = preview.querySelector("[data-shutter]");
+  let stream;
+  const cleanup = () => {
+    observer.disconnect();
+    stream?.getTracks().forEach(track => track.stop());
+    video.srcObject = null;
+    shutter.disabled = true;
+  };
+  const observer = new MutationObserver(() => {
+    if (!group.isConnected) preview.close();
+  });
+  preview.addEventListener("close", cleanup, { once: true });
+  preview.querySelector("[data-cancel]").onclick = () => preview.close();
+  preview.showModal();
+  observer.observe(document.body, { childList: true, subtree: true });
+  shutter.onclick = () => {
+    if (!video.videoWidth || !video.videoHeight) return;
+    const canvas = document.createElement("canvas");
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    canvas.getContext("2d").drawImage(video, 0, 0);
+    shutter.disabled = true;
+    canvas.toBlob(photo => {
+      if (!preview.open || !group.isConnected) return;
+      preview.close();
+      if (!photo) {
+        showMessage(status, "Could not capture the image. Try again or upload a photo.");
+        return;
+      }
+      const files = new DataTransfer();
+      files.items.add(new File([photo], "capture.jpg", { type: "image/jpeg" }));
+      picker.files = files.files;
+      picker.dispatchEvent(new Event("change"));
+    }, "image/jpeg", 0.92);
+  };
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: "environment" } }, audio: false
+    });
+    if (!preview.open || !group.isConnected) {
+      cleanup();
+      return;
+    }
+    video.srcObject = stream;
+    await video.play();
+    if (preview.open) shutter.disabled = false;
+  } catch {
+    if (!preview.open) return;
+    preview.close();
+    showMessage(status, "Camera unavailable. Check your camera permission or upload an image.");
+  }
+}
+
 function inputField(field, value, editing = false) {
   const label = escapeHtml(field.label);
   if (field.type === "label") return '<p class="form-label">' + label + '</p>';
   const required = field.required ? " required" : "";
   const name = ' name="' + escapeHtml(field.id) + '"' + required;
   const requiredMark = field.required ? ' <span class="required">*</span>' : '';
+  if (field.type === "attachment") return attachmentInput(field, value, label, requiredMark);
   let input;
   if (field.type === "list") {
     const selected = new Set(Array.isArray(value) ? value : []);
@@ -630,12 +811,98 @@ function inputField(field, value, editing = false) {
     const initial = type === "date" && !editing ? todayForDateInput() : value;
     input = '<input type="' + type + '"' + name + extras + ' value="' + escapeHtml(initial) + '">';
   }
-  return '<label>' + label + requiredMark + input + '</label>';
+  const labeled = '<label>' + label + requiredMark + input + '</label>';
+  if (field.ocr !== true || !photoTextFields.has(field.type)) return labeled;
+  return '<div data-photo-text="' + field.type + '">' + labeled +
+    '<div class="actions photo-actions">' +
+    '<button type="button" data-photo="upload" aria-label="Upload image for ' + label + '">Upload image</button>' +
+    '<button type="button" data-photo="camera" aria-label="Capture image for ' + label + '">Capture image</button></div>' +
+    '<input type="file" accept="image/*" data-picker="upload" hidden>' +
+    '<input type="file" accept="image/*" capture="environment" data-picker="camera" hidden>' +
+    '<dialog class="photo-preview" aria-label="Camera preview for ' + label + '">' +
+    '<video autoplay muted playsinline aria-label="Live camera preview"></video>' +
+    '<div class="actions photo-actions"><button type="button" data-shutter disabled>Take photo</button>' +
+    '<button type="button" data-cancel>Cancel</button></div></dialog>' +
+    '<div role="status" class="notice" data-field-status hidden></div></div>';
+}
+
+function attachmentInput(field, value, label, requiredMark) {
+  return '<fieldset data-attachment><legend>' + label + requiredMark + '</legend>' +
+    '<label>Upload file<input type="file" name="' + escapeHtml(field.id) + '"></label>' +
+    '<div class="actions photo-actions"><button type="button" data-attach-camera>Capture photo</button>' +
+    '<button type="button" data-attach-clear>Clear selection</button></div>' +
+    '<input type="file" accept="image/*" capture="environment" data-attach-picker hidden>' +
+    '<dialog class="photo-preview" aria-label="Camera preview for ' + label + '">' +
+    '<video autoplay muted playsinline aria-label="Live camera preview"></video>' +
+    '<div class="actions photo-actions"><button type="button" data-shutter disabled>Take photo</button>' +
+    '<button type="button" data-cancel>Cancel</button></div></dialog>' +
+    '<p>One file per field, up to 50 MB. Documents, photos, video and audio are supported.</p>' +
+    '<p role="status" data-attachment-status>' + (value?.name ? 'Saved file: ' + escapeHtml(value.name) : '') +
+    '</p></fieldset>';
+}
+
+function connectAttachments(form) {
+  for (const group of form.querySelectorAll("[data-attachment]")) {
+    const upload = group.querySelector("input[name]");
+    const camera = group.querySelector("[data-attach-picker]");
+    const status = group.querySelector("[data-attachment-status]");
+    const original = status.textContent;
+    upload.onchange = () => {
+      camera.value = "";
+      status.textContent = upload.files[0]?.name || original;
+    };
+    camera.onchange = () => {
+      if (!camera.files[0]) return;
+      upload.value = "";
+      status.textContent = camera.files[0].name;
+    };
+    group.querySelector("[data-attach-camera]").onclick = () => {
+      if (navigator.mediaDevices?.getUserMedia) void capturePhoto(group, camera, status);
+      else camera.click();
+    };
+    group.querySelector("[data-attach-clear]").onclick = () => {
+      upload.value = "";
+      camera.value = "";
+      status.textContent = original;
+    };
+    form.addEventListener("reset", () => { status.textContent = original; });
+  }
+}
+
+async function saveAttachmentAnswers(form, fields, action, previous = {}) {
+  const answers = formAnswers(form, fields);
+  const workspaceId = store.id;
+  const uploader = user.id;
+  const pending = [];
+  for (const field of fields.filter(item => item.type === "attachment")) {
+    const upload = form.elements.namedItem(field.id);
+    const file = upload.files[0] || upload.closest("fieldset").querySelector("[data-attach-picker]").files[0];
+    if (!file) {
+      if (previous[field.id]) answers[field.id] = previous[field.id];
+      else if (field.required) throw new Error(field.label + " is required.");
+      continue;
+    }
+    if (!file.size || file.size > 50 * 1024 * 1024) {
+      throw new Error(field.label + " must be a non-empty file up to 50 MB.");
+    }
+    pending.push({ field, file });
+  }
+  for (const { field, file } of pending) {
+    let uploaded = uploadedFiles.get(file);
+    if (!uploaded?.path.startsWith(workspaceId + "/" + uploader + "/")) {
+      const path = workspaceId + "/" + uploader + "/" + crypto.randomUUID();
+      check(await db.storage.from(attachmentBucket).upload(path, file));
+      uploaded = { path, name: file.name.trim().slice(0, 255) || "Attachment" };
+      uploadedFiles.set(file, uploaded);
+    }
+    answers[field.id] = uploaded;
+  }
+  return action(answers);
 }
 
 function formAnswers(form, fields) {
   const formData = new FormData(form);
-  return Object.fromEntries(fields.filter(field => field.type !== "label").map(field => {
+  return Object.fromEntries(fields.filter(field => !["label", "attachment"].includes(field.type)).map(field => {
     const value = formData.get(field.id);
     if (field.type === "list") return [field.id, formData.getAll(field.id)];
     if (field.type === "checkbox") return [field.id, formData.has(field.id)];
@@ -680,17 +947,18 @@ function submitView(view) {
     submitView(view);
   };
   const form = view.querySelector("#submission");
+  connectPhotoText(form);
+  connectAttachments(form);
   form.onsubmit = event => {
     event.preventDefault();
-    const answers = formAnswers(form, template.fields);
-    perform(form, async () => check(await db.rpc("shop_submit", {
+    perform(form, () => saveAttachmentAnswers(form, template.fields, async answers => check(await db.rpc("shop_submit", {
       p_template: template.id, p_answers: answers,
       ...(template.revision ? { p_revision: template.revision } : {})
-    })), () => {
+    }))), () => {
       const today = todayForDateInput();
       form.querySelectorAll('input[type="date"]').forEach(input => { input.defaultValue = today; });
       form.reset();
-      showMessage(form.querySelector(".notice"), "Submission saved.", "success");
+      showMessage(form.querySelector(".notice:not([data-field-status])"), "Submission saved.", "success");
       form.querySelector("input, select, textarea")?.focus();
       void refreshRecent();
     });
@@ -794,12 +1062,13 @@ function templatesView(view) {
   };
   form.onsubmit = event => {
     event.preventDefault();
-    const fields = draft.map(({ optionsText, ...field }) => {
+    const fields = draft.map(({ optionsText, ocr, ...field }) => {
       if (field.type === "label") return { ...field, required: false, unique: false };
+      if (field.type === "attachment") return { ...field, unique: false };
       if (["select", "list"].includes(field.type)) {
         return { ...field, options: optionsText.split(/\r?\n/).map(value => value.trim()).filter(Boolean) };
       }
-      return field;
+      return ocr && photoTextFields.has(field.type) ? { ...field, ocr: true } : field;
     });
     const name = draftName.trim();
     const editing = editingTemplate;
@@ -929,8 +1198,11 @@ function renderFields(form) {
       (["select", "list"].includes(field.type) ? '<label>Choices, one per line<textarea data-prop="optionsText" rows="3" required>' +
         escapeHtml(field.optionsText) + '</textarea></label>' : '') +
       '<div class="field-actions">' + (field.type === "label" ? '' : '<label class="check"><input type="checkbox" data-prop="required"' +
-        (field.required ? ' checked' : '') + locked + '> Required</label><label class="check"><input type="checkbox" data-prop="unique"' +
-        (field.unique ? ' checked' : '') + locked + '> Unique</label>') +
+        (field.required ? ' checked' : '') + locked + '> Required</label>' +
+        (field.type === "attachment" ? '' : '<label class="check"><input type="checkbox" data-prop="unique"' +
+        (field.unique ? ' checked' : '') + locked + '> Unique</label>')) +
+      (photoTextFields.has(field.type) ? '<label class="check"><input type="checkbox" data-prop="ocr"' +
+        (field.ocr === true ? ' checked' : '') + '> Read text from photo (OCR)</label>' : '') +
       '<div class="field-controls"><button type="button" data-move="up"' +
       (index === 0 ? ' disabled' : '') + '>Move up</button>' +
       '<button type="button" data-move="down"' + (index === draft.length - 1 ? ' disabled' : '') + '>Move down</button>' +
@@ -1044,12 +1316,13 @@ function editSubmission(view, row, opener) {
     opener.focus();
   };
   const form = editor.querySelector("form");
+  connectPhotoText(form);
+  connectAttachments(form);
   form.onsubmit = event => {
     event.preventDefault();
-    const answers = formAnswers(form, fields);
-    perform(form, async () => check(await db.rpc("shop_edit_submission", {
+    perform(form, () => saveAttachmentAnswers(form, fields, async answers => check(await db.rpc("shop_edit_submission", {
       p_submission: row.id, p_expected: row.edit_revision, p_answers: answers
-    })), () => {
+    })), row.answers), () => {
       historyMessage = "Submission updated.";
       navigate("history");
     });
