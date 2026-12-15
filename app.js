@@ -632,22 +632,46 @@ function templateOptions(selected) {
 }
 
 const photoTextFields = new Set(["text", "textarea", "plate"]);
-let ocrLibrary;
+let ocrEngine;
 
 function loadOcr() {
-  if (!ocrLibrary) {
-    ocrLibrary = new Promise((resolve, reject) => {
-      const script = document.createElement("script");
-      script.src = "https://cdn.jsdelivr.net/npm/tesseract.js@6.0.1/dist/tesseract.min.js";
-      script.onload = () => window.Tesseract?.createWorker ? resolve(window.Tesseract) : reject();
-      script.onerror = reject;
-      document.head.append(script);
-    }).catch(error => {
-      ocrLibrary = undefined;
-      throw error;
-    });
+  if (!ocrEngine) {
+    const assets = new URL("ocr/", appBase);
+    ocrEngine = import(new URL("engine.mjs", assets).href)
+      .then(async ({ PaddleOCR }) => {
+        const runtime = await fetch(new URL("ort-wasm-simd-threaded.jsep.wasm.gz", assets));
+        if (!runtime.ok || !runtime.body) throw new Error("Could not load the OCR runtime.");
+        const bytes = await new Response(runtime.body.pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
+        const wasm = URL.createObjectURL(new Blob([bytes], { type: "application/wasm" }));
+        let engine;
+        try {
+          engine = await PaddleOCR.create({
+            textDetectionModelName: "PP-OCRv6_tiny_det",
+            textRecognitionModelName: "PP-OCRv6_tiny_rec",
+            textDetectionModelAsset: { url: new URL("detection.tar", assets).href },
+            textRecognitionModelAsset: { url: new URL("recognition.tar", assets).href },
+            initialize: false,
+            worker: true,
+            ortOptions: {
+              backend: "wasm", numThreads: 1,
+              wasmPaths: { mjs: new URL("ort-wasm-simd-threaded.jsep.mjs", assets).href, wasm }
+            }
+          });
+          await engine.initialize();
+          return engine;
+        } catch (error) {
+          await engine?.dispose();
+          throw error;
+        } finally {
+          URL.revokeObjectURL(wasm);
+        }
+      })
+      .catch(error => {
+        ocrEngine = undefined;
+        throw error;
+      });
   }
-  return ocrLibrary;
+  return ocrEngine;
 }
 
 async function prepareOcrImage(file) {
@@ -705,18 +729,14 @@ function connectPhotoText(form) {
         const current = () => group.isConnected && request === scan;
         controls.forEach(control => { control.disabled = true; });
         showMessage(status, "Reading the image…", "progress");
-        let worker;
         try {
           const engine = await loadOcr();
           if (!current()) return;
-          worker = await engine.createWorker("eng");
-          if (!current()) return;
           const image = await prepareOcrImage(file);
           if (!current()) return;
-          await worker.setParameters({ tessedit_pageseg_mode: engine.PSM.SPARSE_TEXT });
-          const { data } = await worker.recognize(image);
+          const [result] = await engine.predict(image);
           if (!current()) return;
-          const recognized = data.text.trim();
+          const recognized = result.items.map(item => item.text.trim()).filter(Boolean).join("\n");
           if (!recognized) {
             showMessage(status, "No text was found. Try a clearer image or enter the text.");
           } else {
@@ -726,7 +746,6 @@ function connectPhotoText(form) {
           if (current()) showMessage(status, "Could not read the image. Try a clear JPEG or PNG, or enter the text.");
         } finally {
           if (current()) controls.forEach(control => { control.disabled = false; });
-          if (worker) await worker.terminate().catch(() => {});
         }
       };
     });
